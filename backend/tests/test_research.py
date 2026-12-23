@@ -99,3 +99,21 @@ def test_gold_calculation_uses_decimal_costs_and_preserves_timestamps():
     assert result["premium_pct"] == 1.5
     assert "shipping" in result["warnings"][0]
     assert "15 minutes" in result["message"]
+
+
+def test_reward_rounding_cannot_make_gold_cost_negative():
+    now = datetime(2025, 5, 5, 18, tzinfo=UTC)
+    info = gold.GoldInput(
+        spot={"price": "3000", "source": "Test spot", "observed_at": now},
+        retail={"price": "10.006", "source": "Test retailer", "observed_at": now},
+        product="Gold bar",
+        fine_weight="1",
+        tax="0",
+        shipping="0",
+        fees="0",
+        reward_percent="100",
+        availability="In stock",
+    )
+    result = gold.compare(info, now)
+    assert result["upfront"] == result["reward"] == 10.01
+    assert result["effective"] == 0

@@ -4,13 +4,17 @@ import os
 from pathlib import Path
 
 import psycopg
+from psycopg.conninfo import make_conninfo
 from psycopg.rows import dict_row
 
 MIGRATIONS = Path(__file__).resolve().parents[1] / "migrations"
 
 
 def connect():
-    url = os.environ.get("DATABASE_URL", "postgresql://signalforge:signalforge@127.0.0.1:55432/signalforge")
+    url = os.environ.get("DATABASE_URL") or make_conninfo(
+        "postgresql://signalforge@127.0.0.1:55432/signalforge",
+        password=os.environ.get("SIGNALFORGE_DB_PASSWORD"),
+    )
     return psycopg.connect(url, row_factory=dict_row, connect_timeout=5)
 
 

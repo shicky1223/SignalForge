@@ -3,12 +3,26 @@
 import json
 from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal
-from urllib.request import Request, urlopen
+from http.client import HTTPException
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from pydantic import AwareDatetime, BaseModel, Field
 
 D = Decimal
 SPOT_URL = "https://api.gold-api.com/price/XAU"
+MAX_QUOTE_BYTES = 8192
+
+
+class QuoteUnavailable(Exception):
+    """The spot provider did not return a usable quote."""
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+SPOT_OPENER = build_opener(NoRedirect())
 
 
 class GoldQuote(BaseModel):
@@ -33,12 +47,21 @@ class GoldInput(BaseModel):
 
 
 def quote():
-    req = Request(SPOT_URL, headers={"Accept": "application/json"})
-    with urlopen(req, timeout=6) as response:
-        data = json.loads(response.read(8192), parse_float=D)
-    if data.get("symbol") != "XAU" or data.get("currency") != "USD":
-        raise ValueError("Unexpected gold quote symbol or currency.")
-    return GoldQuote(price=data["price"], source="Gold API", observed_at=data["updatedAt"])
+    request = Request(SPOT_URL, headers={"Accept": "application/json"})
+    try:
+        with SPOT_OPENER.open(request, timeout=6) as response:
+            raw = response.read(MAX_QUOTE_BYTES + 1)
+        if len(raw) > MAX_QUOTE_BYTES:
+            raise ValueError("Quote exceeds the expected size.")
+        data = json.loads(raw, parse_float=D)
+        if not isinstance(data, dict) or data.get("symbol") != "XAU" or data.get("currency") != "USD":
+            raise ValueError("Unexpected gold quote symbol or currency.")
+        result = GoldQuote(price=data["price"], source="Gold API", observed_at=data["updatedAt"])
+        if result.observed_at > datetime.now(UTC):
+            raise ValueError("Quote timestamp is in the future.")
+        return result
+    except (OSError, HTTPException, ValueError, KeyError) as error:
+        raise QuoteUnavailable("Gold API is unavailable. Enter a spot observation manually.") from error
 
 
 def money(value):
@@ -51,10 +74,9 @@ def compare(payload, now=None):
         raise ValueError("Observation times must be at or before the current time.")
     spot = payload.spot.price * payload.fine_weight
     missing = [name for name in ("tax", "shipping", "fees") if getattr(payload, name) is None]
-    upfront = payload.retail.price + sum(
-        getattr(payload, name) or D(0) for name in ("tax", "shipping", "fees")
-    )
-    reward = money(payload.retail.price * payload.reward_percent / 100)
+    retail = money(payload.retail.price)
+    upfront = retail + sum(getattr(payload, name) or D(0) for name in ("tax", "shipping", "fees"))
+    reward = money(retail * payload.reward_percent / 100)
     if payload.reward_cap is not None:
         reward = min(reward, payload.reward_cap)
     effective = upfront - reward

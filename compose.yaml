@@ -4,7 +4,7 @@ services:
     environment:
       POSTGRES_DB: signalforge
       POSTGRES_USER: signalforge
-      POSTGRES_PASSWORD: signalforge
+      POSTGRES_PASSWORD: ${SIGNALFORGE_DB_PASSWORD:?Set SIGNALFORGE_DB_PASSWORD before starting PostgreSQL}
     ports:
       - "127.0.0.1:55432:5432"
     volumes:

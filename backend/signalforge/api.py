@@ -1,19 +1,16 @@
 """Local SignalForge API for research, paper trading and Gold Desk."""
 
 import itertools
-import math
 import os
 import platform
 from contextlib import asynccontextmanager
-from datetime import UTC, date, datetime
-from http.client import HTTPException as ProviderHTTPError
+from datetime import date
 from pathlib import Path
-from urllib.parse import urlsplit
 from uuid import UUID
 
 import psycopg
-from fastapi import Depends, FastAPI, HTTPException, Query, Request
-from fastapi.encoders import jsonable_encoder
+from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from psycopg.types.json import Jsonb
@@ -21,6 +18,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from signalforge import gold, market, paper, research
 from signalforge.db import connect, migrate
+from signalforge.http import LocalWorkspace
 
 
 def dependency():
@@ -56,17 +54,22 @@ async def lifespan(_app):
     yield
 
 
-app = FastAPI(title="SignalForge", lifespan=lifespan, docs_url="/api/docs", openapi_url="/api/openapi.json")
-app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "testserver"])
+app = FastAPI(
+    title="SignalForge", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url="/api/openapi.json"
+)
+app.add_middleware(LocalWorkspace)
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1"])
 
 
-@app.middleware("http")
-async def local_writes(request: Request, call_next):
-    if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
-        origin = request.headers.get("origin")
-        if origin and urlsplit(origin).netloc != request.headers.get("host"):
-            return JSONResponse({"detail": "Cross-origin writes are disabled."}, status_code=403)
-    return await call_next(request)
+@app.exception_handler(RequestValidationError)
+async def invalid_input(_request, error):
+    detail = [{"loc": item["loc"], "msg": item["msg"]} for item in error.errors()]
+    return JSONResponse({"detail": detail}, status_code=422)
+
+
+@app.exception_handler(psycopg.DataError)
+async def unsupported_input(_request, _error):
+    return JSONResponse({"detail": "A value cannot be stored in PostgreSQL."}, status_code=422)
 
 
 @app.exception_handler(ValueError)
@@ -116,7 +119,7 @@ def experiment(conn, experiment_id):
 def save_run(conn, config, rows):
     try:
         result = research.run_backtest(rows, config)
-    except (OverflowError, ArithmeticError) as error:
+    except ArithmeticError as error:
         raise ValueError("The observed price range cannot be represented by these metrics.") from error
     result["environment"] = {"python": platform.python_version(), "strategy": research.VERSION}
     joined = conn.execute(
@@ -329,6 +332,7 @@ def report(experiment_id: UUID, download: bool = False, conn=DB):
 
 @app.get("/api/paper")
 def portfolio(conn=DB):
+    conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
     result = paper.portfolio(conn)
     result.update(
         orders=paper.orders(conn),
@@ -345,60 +349,24 @@ def propose(order: paper.OrderInput, conn=DB):
 @app.post("/api/paper/order-from-signal", status_code=201)
 def propose_signal(payload: paper.SignalOrder, conn=DB):
     run = experiment(conn, payload.experiment_id)
-    signal = run["result"]["latest_signal"]
-    if signal["target"] is None:
-        raise ValueError("This strategy still needs more warm-up data.")
-    paper.lock_account(conn)
-    cash, _, positions, _, _ = paper.ledger(conn)
-    existing = conn.execute(
-        """
-        SELECT id FROM paper_orders WHERE symbol=%s AND status IN ('proposed','approved','partially filled')
-    """,
-        (run["symbol"],),
-    ).fetchone()
-    if existing:
-        raise ValueError("Review or close the existing order for this symbol first.")
-    held = positions.get(run["symbol"], {}).get("quantity", 0)
-    close = paper.D(str(signal["close"]))
-    config = run["config"]
-    available = cash - paper.D(str(config["commission"]))
-    modeled_price = close * (1 + paper.D(str(config["slippage_bps"])) / 10000)
-    quantity = math.floor(available / modeled_price) if signal["target"] else held
-    if (signal["target"] and held) or quantity <= 0:
-        raise ValueError(
-            "There is no position change at the latest target with current paper holdings and cash."
-        )
-    order = paper.OrderInput(
-        symbol=run["symbol"],
-        side="buy" if signal["target"] else "sell",
-        quantity=min(quantity, 1_000_000_000),
-        reference_price=close,
-        rationale=f"SMA target from {signal['date']}. Reference is the observed close.",
-    )
-    return paper.propose(conn, order, run["id"], signal["target"])
+    return paper.propose_from_signal(conn, run)
 
 
 @app.patch("/api/paper/orders/{order_id}")
 def review_order(order_id: UUID, payload: paper.OrderAction, conn=DB):
     paper.lock_account(conn)
     order = require(conn.execute("SELECT * FROM paper_orders WHERE id=%s", (order_id,)).fetchone(), "Order")
-    allowed = {
-        "proposed": {"approved", "rejected", "canceled"},
-        "approved": {"canceled"},
-        "partially filled": {"canceled"},
-    }
-    if payload.action not in allowed.get(order["status"], set()):
-        raise ValueError("This order cannot transition to that status.")
-    return conn.execute(
-        "UPDATE paper_orders SET status=%s WHERE id=%s RETURNING *", (payload.action, order_id)
-    ).fetchone()
+    return paper.review(conn, order, payload.action)
 
 
 @app.post("/api/paper/orders/{order_id}/fills", status_code=201)
 def fill_order(order_id: UUID, payload: paper.FillInput, conn=DB):
     paper.lock_account(conn)
     order = require(conn.execute("SELECT * FROM paper_orders WHERE id=%s", (order_id,)).fetchone(), "Order")
-    return paper.record_fill(conn, order, payload)
+    try:
+        return paper.record_fill(conn, order, payload)
+    except paper.FillConflict as error:
+        raise HTTPException(409, str(error)) from error
 
 
 @app.get("/api/paper/orders.csv")
@@ -432,12 +400,9 @@ def journal(payload: paper.Note, conn=DB):
 @app.post("/api/gold/spot")
 def refresh_spot():
     try:
-        observation = gold.quote()
-        if observation.observed_at > datetime.now(UTC):
-            raise ValueError("Quote timestamp is in the future.")
-        return observation
-    except (OSError, ProviderHTTPError, ValueError, TypeError, KeyError, AttributeError) as error:
-        raise HTTPException(502, "Gold API is unavailable. Enter a spot observation manually.") from error
+        return gold.quote()
+    except gold.QuoteUnavailable as error:
+        raise HTTPException(502, str(error)) from error
 
 
 @app.get("/api/gold")
@@ -450,7 +415,7 @@ def compare_gold(payload: gold.GoldInput, conn=DB):
     result = gold.compare(payload)
     return conn.execute(
         "INSERT INTO gold_comparisons (input,result) VALUES (%s,%s) RETURNING *",
-        (Jsonb(jsonable_encoder(payload)), Jsonb(result)),
+        (Jsonb(payload.model_dump(mode="json")), Jsonb(result)),
     ).fetchone()
 
 

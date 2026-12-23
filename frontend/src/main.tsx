@@ -33,7 +33,8 @@ import {
 import { DataLab, Learn, lessons, StrategyLab } from "./labs";
 import { Overview } from "./overview";
 import { Backtest, Registry, Report } from "./research-pages";
-import { GoldDesk, PaperDesk } from "./paper-gold";
+import { GoldDesk } from "./gold-desk";
+import { PaperDesk } from "./paper-desk";
 import { Issue, Skeleton } from "./ui";
 
 type NavItem = { id: PageId; title: string; icon: typeof Activity };

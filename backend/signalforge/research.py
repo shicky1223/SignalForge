@@ -1,6 +1,7 @@
 """Single-asset educational backtester. All decisions use completed daily bars."""
 
 import itertools
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from datetime import date
 from math import floor, isfinite, sqrt
@@ -34,15 +35,12 @@ class BacktestConfig(BaseModel):
         return self
 
 
-def indicators(bars, fast, slow):
+def signals(bars, fast, slow):
     closes = [row["close"] for row in bars]
     points = []
-    returns = [closes[i] / closes[i - 1] - 1 for i in range(1, len(closes))]
-    peak = 0.0
-    for index, row in enumerate(bars):
-        peak = max(peak, row["close"])
-        short_sma = mean(closes[index + 1 - fast : index + 1]) if index + 1 >= fast else None
-        long_sma = mean(closes[index + 1 - slow : index + 1]) if index + 1 >= slow else None
+    for end, row in enumerate(bars, start=1):
+        short_sma = mean(closes[end - fast : end]) if end >= fast else None
+        long_sma = mean(closes[end - slow : end]) if end >= slow else None
         points.append(
             {
                 "date": row["date"],
@@ -50,10 +48,22 @@ def indicators(bars, fast, slow):
                 "fast": short_sma,
                 "slow": long_sma,
                 "target": None if long_sma is None else int(short_sma > long_sma),
-                "daily_return": returns[index - 1] if index else None,
-                "volatility": stdev(returns[index - 20 : index]) * sqrt(252) if index >= 20 else None,
-                "drawdown": row["close"] / peak - 1,
             }
+        )
+    return points
+
+
+def indicators(bars, fast, slow):
+    points = signals(bars, fast, slow)
+    returns = [current["close"] / prior["close"] - 1 for prior, current in itertools.pairwise(bars)]
+    peak = 0.0
+    for index, point in enumerate(points):
+        close = point["close"]
+        peak = max(peak, close)
+        point.update(
+            daily_return=returns[index - 1] if index else None,
+            volatility=stdev(returns[index - 20 : index]) * sqrt(252) if index >= 20 else None,
+            drawdown=close / peak - 1,
         )
     return points
 
@@ -163,6 +173,7 @@ def measure(series, trades, capital, baseline=None):
         if variance > 0:
             beta = sum((x - strategy_mean) * (y - market_mean) for x, y in zip(daily, bench_daily)) / variance
             alpha = (strategy_mean - beta * market_mean) * 252
+    average_equity = mean(equities)
     return {
         "starting_equity": capital,
         "ending_equity": equities[-1],
@@ -180,8 +191,8 @@ def measure(series, trades, capital, baseline=None):
         "average_loss": mean(losses) if losses else None,
         "profit_factor": sum(wins) / -sum(losses) if losses else None,
         "exposure": sum(row["shares"] > 0 for row in series) / len(series),
-        "turnover": sum(trade["quantity"] * trade["price"] for trade in trades) / mean(equities)
-        if mean(equities)
+        "turnover": sum(trade["quantity"] * trade["price"] for trade in trades) / average_equity
+        if average_equity
         else None,
         "trade_count": len(trades),
         "benchmark_return": benchmark_return,
@@ -195,15 +206,11 @@ def measure(series, trades, capital, baseline=None):
 
 
 def run_backtest(bars, config):
-    selected = [
-        i
-        for i, row in enumerate(bars)
-        if (not config.start or row["date"] >= str(config.start))
-        and (not config.end or row["date"] <= str(config.end))
-    ]
-    if len(selected) < 10:
+    dates = [bar["date"] for bar in bars]
+    first = bisect_left(dates, str(config.start)) if config.start else 0
+    last = bisect_right(dates, str(config.end)) if config.end else len(dates)
+    if last - first < 10:
         raise ValueError("The selected range must contain at least 10 bars.")
-    first, last = selected[0], selected[-1] + 1
     if last <= config.slow:
         raise ValueError("Use a longer dataset or shorter slow window to warm up the strategy.")
     points = indicators(bars[:last], config.fast, config.slow)
@@ -230,15 +237,13 @@ def run_backtest(bars, config):
         )
 
     sensitivity = []
+    train_end = first + train
     for fast in sorted({max(2, config.fast // 2), config.fast, min(250, config.fast * 2)}):
         for slow in sorted({max(3, config.slow // 2), config.slow, min(500, config.slow * 2)}):
-            train_end = first + train
             if fast >= slow or slow >= train_end:
                 continue
             variant = config.model_copy(update={"fast": fast, "slow": slow})
-            train_series, _ = simulate(
-                bars, indicators(bars[:train_end], fast, slow), variant, first, train_end
-            )
+            train_series, _ = simulate(bars, signals(bars[:train_end], fast, slow), variant, first, train_end)
             sensitivity.append(
                 {"fast": fast, "slow": slow, "total_return": train_series[-1]["equity"] / config.capital - 1}
             )
