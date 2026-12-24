@@ -152,3 +152,54 @@ def test_local_api_applies_boundaries(client):
     assert invalid.status_code == 422
     assert "private draft text" not in invalid.text
     assert client.get("/api/paper").json()["journal"] == []
+
+
+def test_zscore_experiment_round_trip_and_paper_target(client):
+    bars = [
+        {
+            "date": f"2025-03-{index:02d}",
+            "open": close,
+            "high": close,
+            "low": close,
+            "close": close,
+            "volume": 100,
+        }
+        for index, close in enumerate([10, 11, 12, 7, 9, 13, 14, 15, 16, 17, 18, 5], start=1)
+    ]
+    imported = client.post(
+        "/api/datasets",
+        json={
+            "symbol": "ZTEST",
+            "name": "Z-score fixture",
+            "source": "Synthetic example",
+            "adjustment": "raw",
+            "csv_text": to_csv(bars),
+        },
+    )
+    assert imported.status_code == 201, imported.text
+    config = {
+        "dataset_id": imported.json()["id"],
+        "hypothesis": "A large decline can revert",
+        "strategy": "zscore",
+        "lookback": 3,
+        "entry_z": 2,
+        "exit_z": 0,
+    }
+    invalid = client.post("/api/experiments", json=config | {"exit_z": -2})
+    assert invalid.status_code == 422
+    assert "Exit z-score must be above" in invalid.text
+
+    response = client.post("/api/experiments", json=config)
+    assert response.status_code == 201, response.text
+    run = response.json()
+    assert run["config"]["strategy"] == "zscore"
+    assert run["strategy_version"] == "zscore-1.0.0"
+    assert run["result"]["series"][3]["zscore"] < -2
+    path = "/api/experiments/" + run["id"]
+    assert client.get(path).json()["result"] == run["result"]
+    assert client.post("/api/experiments", json=run["config"]).json()["result"] == run["result"]
+    report = client.get(path + "/report?download=true")
+    assert "Z-score mean reversion" in report.text and "population standard deviation" in report.text
+    proposal = client.post("/api/paper/order-from-signal", json={"experiment_id": run["id"]})
+    assert proposal.status_code == 201, proposal.text
+    assert "Z-score mean reversion target" in proposal.json()["rationale"]

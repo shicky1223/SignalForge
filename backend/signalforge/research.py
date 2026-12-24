@@ -6,18 +6,23 @@ from dataclasses import dataclass
 from datetime import date
 from math import floor, isfinite, sqrt
 from statistics import mean, stdev
+from typing import ClassVar, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from signalforge import mean_reversion
 
 VERSION = "sma-1.0.0"
+ZSCORE_VERSION = "zscore-1.0.0"
+STRATEGY_NAMES = {"sma": "SMA crossover", "zscore": "Z-score mean reversion"}
 
 
-class BacktestConfig(BaseModel):
+class ExecutionConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     dataset_id: UUID
     hypothesis: str = Field(min_length=1, max_length=2000)
-    fast: int = Field(default=20, ge=2, le=250)
-    slow: int = Field(default=100, ge=3, le=500)
     capital: float = Field(default=100_000, ge=100, le=100_000_000)
     commission: float = Field(default=1, ge=0, le=500)
     slippage_bps: float = Field(default=5, ge=0, le=500)
@@ -25,14 +30,73 @@ class BacktestConfig(BaseModel):
     end: date | None = None
 
     @model_validator(mode="after")
-    def validate_windows(self):
+    def validate_run(self):
         if not self.hypothesis.strip():
             raise ValueError("State a hypothesis before running an experiment.")
-        if self.fast >= self.slow:
-            raise ValueError("Fast window must be shorter than the slow window.")
         if self.start and self.end and self.start >= self.end:
             raise ValueError("Start date must be earlier than end date.")
         return self
+
+
+class BacktestConfig(ExecutionConfig):
+    strategy: Literal["sma"] = "sma"
+    version: ClassVar[str] = VERSION
+    trade_indicators: ClassVar[tuple[str, ...]] = ("fast", "slow")
+    fast: int = Field(default=20, ge=2, le=250)
+    slow: int = Field(default=100, ge=3, le=500)
+
+    @model_validator(mode="after")
+    def validate_windows(self):
+        if self.fast >= self.slow:
+            raise ValueError("Fast window must be shorter than the slow window.")
+        return self
+
+    @property
+    def warmup(self):
+        return self.slow
+
+    def signal_points(self, bars):
+        return signals(bars, self.fast, self.slow)
+
+    def variations(self):
+        windows = sorted({max(2, self.fast // 2), self.fast, min(250, self.fast * 2)})
+        for fast in windows:
+            for slow in sorted({max(3, self.slow // 2), self.slow, min(500, self.slow * 2)}):
+                if fast < slow:
+                    yield {"fast": fast, "slow": slow}
+
+
+class ZScoreConfig(ExecutionConfig):
+    strategy: Literal["zscore"]
+    version: ClassVar[str] = ZSCORE_VERSION
+    trade_indicators: ClassVar[tuple[str, ...]] = ("mean", "stddev", "zscore")
+    lookback: int = Field(default=20, ge=2, le=500)
+    entry_z: float = Field(default=2.0, ge=0.25, le=10)
+    exit_z: float = Field(default=0.0, ge=-5, le=5)
+
+    @model_validator(mode="after")
+    def validate_thresholds(self):
+        if self.exit_z <= -self.entry_z:
+            raise ValueError("Exit z-score must be above the negative entry threshold.")
+        return self
+
+    @property
+    def warmup(self):
+        return self.lookback + 1
+
+    def signal_points(self, bars):
+        return mean_reversion.signals(bars, self.lookback, self.entry_z, self.exit_z)
+
+    def variations(self):
+        windows = sorted({max(2, self.lookback // 2), self.lookback, min(500, self.lookback * 2)})
+        thresholds = sorted({max(0.25, self.entry_z / 2), self.entry_z, min(10, self.entry_z * 2)})
+        for lookback in windows:
+            for entry_z in thresholds:
+                if -entry_z < self.exit_z:
+                    yield {"lookback": lookback, "entry_z": entry_z, "exit_z": self.exit_z}
+
+
+ResearchConfig = BacktestConfig | ZScoreConfig
 
 
 def signals(bars, fast, slow):
@@ -54,7 +118,10 @@ def signals(bars, fast, slow):
 
 
 def indicators(bars, fast, slow):
-    points = signals(bars, fast, slow)
+    return with_diagnostics(bars, signals(bars, fast, slow))
+
+
+def with_diagnostics(bars, points):
     returns = [current["close"] / prior["close"] - 1 for prior, current in itertools.pairwise(bars)]
     peak = 0.0
     for index, point in enumerate(points):
@@ -121,8 +188,7 @@ def simulate(bars, points, config, first, last):
                         "slippage_cost": abs(price - bar["open"]) * quantity,
                         "cash": strategy.cash,
                         "shares": strategy.quantity,
-                        "fast": previous["fast"],
-                        "slow": previous["slow"],
+                        **{key: previous[key] for key in config.trade_indicators},
                     }
                 )
         equity = strategy.cash + strategy.quantity * bar["close"]
@@ -140,6 +206,7 @@ def simulate(bars, points, config, first, last):
                 "shares": strategy.quantity,
                 "close": bar["close"],
                 "target": points[index]["target"],
+                **({"zscore": points[index]["zscore"]} if config.strategy == "zscore" else {}),
             }
         )
     return series, trades
@@ -211,9 +278,9 @@ def run_backtest(bars, config):
     last = bisect_right(dates, str(config.end)) if config.end else len(dates)
     if last - first < 10:
         raise ValueError("The selected range must contain at least 10 bars.")
-    if last <= config.slow:
-        raise ValueError("Use a longer dataset or shorter slow window to warm up the strategy.")
-    points = indicators(bars[:last], config.fast, config.slow)
+    if last <= config.warmup:
+        raise ValueError("Use a longer dataset or shorter strategy window to warm up the strategy.")
+    points = with_diagnostics(bars[:last], config.signal_points(bars[:last]))
     series, trades = simulate(bars, points, config, first, last)
     train, validation = int(len(series) * 0.60), int(len(series) * 0.80)
     splits = []
@@ -238,20 +305,18 @@ def run_backtest(bars, config):
 
     sensitivity = []
     train_end = first + train
-    for fast in sorted({max(2, config.fast // 2), config.fast, min(250, config.fast * 2)}):
-        for slow in sorted({max(3, config.slow // 2), config.slow, min(500, config.slow * 2)}):
-            if fast >= slow or slow >= train_end:
-                continue
-            variant = config.model_copy(update={"fast": fast, "slow": slow})
-            train_series, _ = simulate(bars, signals(bars[:train_end], fast, slow), variant, first, train_end)
-            sensitivity.append(
-                {"fast": fast, "slow": slow, "total_return": train_series[-1]["equity"] / config.capital - 1}
-            )
+    train_bars = bars[:train_end]
+    for params in config.variations():
+        variant = config.model_copy(update=params)
+        if variant.warmup >= train_end:
+            continue
+        train_series, _ = simulate(train_bars, variant.signal_points(train_bars), variant, first, train_end)
+        sensitivity.append({**params, "total_return": train_series[-1]["equity"] / config.capital - 1})
     warnings = [
         "Single asset with daily bars. Gaps, liquidity, dividends and survivorship need separate review.",
         "The split is chronological (60/20/20). Tuning on validation or test results invalidates holdout claims.",
     ]
-    if first < config.slow:
+    if first < config.warmup:
         warnings.append("The strategy stays in cash during warm-up. Buy and hold starts on the first open.")
     return {
         "series": series,

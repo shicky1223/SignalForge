@@ -29,6 +29,7 @@ import {
   type FullExperiment,
   type PageId,
   useResource,
+  strategyNames,
 } from "./model";
 import { DataLab, Learn, lessons, StrategyLab } from "./labs";
 import { Overview } from "./overview";
@@ -216,10 +217,8 @@ function SearchBox({
               >
                 <FlaskConical size={16} />
                 {run.symbol +
-                  " · SMA " +
-                  run.config.fast +
-                  "/" +
-                  run.config.slow}
+                  " · " +
+                  strategyNames[run.config.strategy ?? "sma"]}
                 <ArrowRight size={14} />
               </button>
             ))}

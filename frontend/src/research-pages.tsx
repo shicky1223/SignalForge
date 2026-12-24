@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { Fragment, useEffect, useState, type FormEvent } from "react";
 import {
   ArrowRight,
   Download,
@@ -15,16 +15,20 @@ import {
   money,
   percent,
   sourceLabel,
+  strategyNames,
+  strategySummary,
   useCommand,
   useResource,
   type Config,
   type Dataset,
   type Experiment,
   type FullExperiment,
+  type StrategyId,
 } from "./model";
 import {
   Action,
   Badge,
+  Chart,
   Empty,
   Issue,
   Menu,
@@ -119,9 +123,33 @@ function RunResults({
   full?: boolean;
 }) {
   const result = run.result;
+  const config = run.config;
+  const zscore = config.strategy === "zscore";
   return (
     <div className="stack">
       <Performance run={run} />
+      {config.strategy === "zscore" && (
+        <Panel
+          title="Z-score history"
+          subtitle="Prior closes set the mean and population standard deviation."
+        >
+          <Chart
+            data={result.series.map((point) => ({
+              date: point.date,
+              zscore:
+                point.zscore == null ? null : Number(point.zscore.toFixed(3)),
+              entry: -config.entry_z,
+              exit: config.exit_z,
+            }))}
+            mode="number"
+            lines={[
+              { key: "zscore", name: "Z-score" },
+              { key: "entry", name: "Enter long", dashed: true },
+              { key: "exit", name: "Exit to cash", dashed: true },
+            ]}
+          />
+        </Panel>
+      )}
       <Panel
         title="Data splits"
         subtitle="Chronological 60 / 20 / 20 · positions carry across boundaries"
@@ -168,16 +196,24 @@ function RunResults({
             <table>
               <thead>
                 <tr>
-                  <th>Fast SMA</th>
-                  <th>Slow SMA</th>
+                  <th>{zscore ? "Prior closes" : "Fast SMA"}</th>
+                  <th>{zscore ? "Entry threshold (−z)" : "Slow SMA"}</th>
+                  {zscore && <th>Exit z</th>}
                   <th>Training return</th>
                 </tr>
               </thead>
               <tbody>
                 {result.sensitivity.map((row) => (
-                  <tr key={row.fast + "/" + row.slow}>
-                    <td>{row.fast}</td>
-                    <td>{row.slow}</td>
+                  <tr
+                    key={
+                      "lookback" in row
+                        ? row.lookback + "/" + row.entry_z
+                        : row.fast + "/" + row.slow
+                    }
+                  >
+                    <td>{"lookback" in row ? row.lookback : row.fast}</td>
+                    <td>{"lookback" in row ? row.entry_z : row.slow}</td>
+                    {"lookback" in row && <td>{row.exit_z}</td>}
                     <td>
                       <Move value={row.total_return} />
                     </td>
@@ -202,7 +238,7 @@ function RunResults({
                   <th>Side</th>
                   <th>Signal</th>
                   <th>Order / fill</th>
-                  <th>Fast / slow</th>
+                  <th>{zscore ? "Z-score" : "Fast / slow"}</th>
                   <th>Quantity</th>
                   <th>Price</th>
                   <th>Costs</th>
@@ -221,7 +257,9 @@ function RunResults({
                     <td>{trade.signal_date}</td>
                     <td>{trade.fill_date}</td>
                     <td>
-                      {decimal(trade.fast)} / {decimal(trade.slow)}
+                      {zscore
+                        ? decimal(trade.zscore)
+                        : decimal(trade.fast) + " / " + decimal(trade.slow)}
                     </td>
                     <td>{trade.quantity}</td>
                     <td>{money(trade.price)}</td>
@@ -293,6 +331,13 @@ export function Backtest({
   saved: (run: FullExperiment) => void;
 }) {
   const [id, setId] = useState(initial?.id || "");
+  const [strategy, setStrategy] = useState<StrategyId>("sma");
+  const hypotheses: Record<StrategyId, string> = {
+    sma: "An SMA crossover can reduce peak-to-trough drawdown compared with buy and hold.",
+    zscore:
+      "A sharp decline relative to recent closes can be followed by a rebound after costs.",
+  };
+  const [hypothesis, setHypothesis] = useState(hypotheses.sma);
   const [result, setResult] = useState<FullExperiment | null>(null);
   const command = useCommand();
   const dataId = id || datasets[0]?.id;
@@ -300,17 +345,30 @@ export function Backtest({
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = new FormData(event.currentTarget);
-    const config: Config = {
+    const execution = {
       dataset_id: dataId,
       hypothesis: String(form.get("hypothesis")),
-      fast: Number(form.get("fast")),
-      slow: Number(form.get("slow")),
       capital: Number(form.get("capital")),
       commission: Number(form.get("commission")),
       slippage_bps: Number(form.get("slippage")),
       start: String(form.get("start")) || null,
       end: String(form.get("end")) || null,
     };
+    const config: Config =
+      strategy === "zscore"
+        ? {
+            ...execution,
+            strategy,
+            lookback: Number(form.get("lookback")),
+            entry_z: Number(form.get("entry_z")),
+            exit_z: Number(form.get("exit_z")),
+          }
+        : {
+            ...execution,
+            strategy,
+            fast: Number(form.get("fast")),
+            slow: Number(form.get("slow")),
+          };
     const run = await command.run(() =>
       api<FullExperiment>("/experiments", config),
     );
@@ -329,10 +387,25 @@ export function Backtest({
       <div className="workbench-grid reversed">
         <Panel
           title="Experiment settings"
-          subtitle="Moving-average crossover"
+          subtitle={strategyNames[strategy]}
           aside={dataset && <Badge>{sourceLabel(dataset.adjustment)}</Badge>}
         >
           <form className="form-body" onSubmit={submit}>
+            <label>
+              Strategy
+              <select
+                value={strategy}
+                onChange={(event) => {
+                  const selected = event.target.value as StrategyId;
+                  if (hypothesis === hypotheses[strategy])
+                    setHypothesis(hypotheses[selected]);
+                  setStrategy(selected);
+                }}
+              >
+                <option value="sma">{strategyNames.sma}</option>
+                <option value="zscore">{strategyNames.zscore}</option>
+              </select>
+            </label>
             <label>
               Dataset
               <DatasetMenu rows={datasets} value={dataId} change={setId} />
@@ -343,32 +416,75 @@ export function Backtest({
                 name="hypothesis"
                 required
                 maxLength={2000}
-                defaultValue="An SMA crossover can reduce peak-to-trough drawdown compared with buy and hold."
+                value={hypothesis}
+                onChange={(event) => setHypothesis(event.target.value)}
               />
             </label>
             <div className="fields">
-              <label>
-                Fast SMA
-                <input
-                  type="number"
-                  name="fast"
-                  required
-                  min={2}
-                  max={250}
-                  defaultValue={initial?.fast || 12}
-                />
-              </label>
-              <label>
-                Slow SMA
-                <input
-                  type="number"
-                  name="slow"
-                  required
-                  min={3}
-                  max={500}
-                  defaultValue={initial?.slow || 38}
-                />
-              </label>
+              {strategy === "zscore" ? (
+                <Fragment key="zscore">
+                  <label>
+                    Prior closes
+                    <input
+                      name="lookback"
+                      type="number"
+                      required
+                      min={2}
+                      max={500}
+                      defaultValue={20}
+                    />
+                  </label>
+                  <label>
+                    Entry threshold (−z)
+                    <input
+                      name="entry_z"
+                      type="number"
+                      required
+                      min={0.25}
+                      max={10}
+                      step="0.01"
+                      defaultValue={2}
+                    />
+                  </label>
+                  <label>
+                    Exit z-score
+                    <input
+                      name="exit_z"
+                      type="number"
+                      required
+                      min={-5}
+                      max={5}
+                      step="0.01"
+                      defaultValue={0}
+                    />
+                  </label>
+                </Fragment>
+              ) : (
+                <Fragment key="sma">
+                  <label>
+                    Fast SMA
+                    <input
+                      type="number"
+                      name="fast"
+                      required
+                      min={2}
+                      max={250}
+                      defaultValue={initial?.fast || 12}
+                    />
+                  </label>
+                  <label>
+                    Slow SMA
+                    <input
+                      type="number"
+                      name="slow"
+                      required
+                      min={3}
+                      max={500}
+                      defaultValue={initial?.slow || 38}
+                    />
+                  </label>
+                </Fragment>
+              )}
               <label>
                 Start date
                 <input
@@ -509,7 +625,11 @@ export function Registry({
               <RunResults run={current} full />
               <div className="stack">
                 <Panel
-                  title={current.symbol + " · SMA crossover"}
+                  title={
+                    current.symbol +
+                    " · " +
+                    strategyNames[current.config.strategy ?? "sma"]
+                  }
                   subtitle={dateLabel(current.created_at)}
                   aside={<Badge>{sourceLabel(current.adjustment)}</Badge>}
                 >
@@ -517,10 +637,8 @@ export function Registry({
                     <p className="muted">{current.config.hypothesis}</p>
                     <div className="mini-metrics">
                       <div>
-                        <span>Fast / slow</span>
-                        <b>
-                          {current.config.fast} / {current.config.slow}
-                        </b>
+                        <span>Parameters</span>
+                        <b>{strategySummary(current.config)}</b>
                       </div>
                       <div>
                         <span>Version</span>
@@ -644,7 +762,9 @@ export function Report({
       </PageTitle>
       <Panel
         title={
-          run ? run.symbol + " · Moving-average crossover" : "Report preview"
+          run
+            ? run.symbol + " · " + strategyNames[run.config.strategy ?? "sma"]
+            : "Report preview"
         }
         aside={
           rows.length ? (

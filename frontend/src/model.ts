@@ -48,17 +48,30 @@ export type Indicator = {
   drawdown: number;
 };
 export type Strategy = Dataset & { points: Indicator[]; version: string };
+type SmaParameters = { fast: number; slow: number };
+type ZScoreParameters = { lookback: number; entry_z: number; exit_z: number };
+export type StrategyId = "sma" | "zscore";
+export const strategyNames: Record<StrategyId, string> = {
+  sma: "SMA crossover",
+  zscore: "Z-score mean reversion",
+};
 export type Config = {
   dataset_id: string;
   hypothesis: string;
-  fast: number;
-  slow: number;
   capital: number;
   commission: number;
   slippage_bps: number;
   start: string | null;
   end: string | null;
-};
+} & (
+  | ({ strategy?: "sma" } & SmaParameters)
+  | ({ strategy: "zscore" } & ZScoreParameters)
+);
+export function strategySummary(config: Config) {
+  return config.strategy === "zscore"
+    ? `${config.lookback} sessions · z ≤ −${config.entry_z} / z ≥ ${config.exit_z}`
+    : `${config.fast} / ${config.slow} sessions`;
+}
 export type Point = {
   date: string;
   equity: number;
@@ -66,6 +79,7 @@ export type Point = {
   drawdown: number;
   cash: number;
   shares: number;
+  zscore?: number | null;
 };
 export type Trade = {
   side: "buy" | "sell";
@@ -79,8 +93,11 @@ export type Trade = {
   slippage_cost: number;
   cash: number;
   shares: number;
-  fast: number;
-  slow: number;
+  fast?: number;
+  slow?: number;
+  zscore?: number | null;
+  mean?: number;
+  stddev?: number;
 };
 export type Metrics = Record<string, number | null>;
 export type Split = {
@@ -107,9 +124,11 @@ export type Experiment = {
     trades: Trade[];
     metrics: Metrics;
     splits: Split[];
-    sensitivity: { fast: number; slow: number; total_return: number }[];
+    sensitivity: ((SmaParameters | ZScoreParameters) & {
+      total_return: number;
+    })[];
     warnings: string[];
-    latest_signal: Indicator;
+    latest_signal: Pick<Indicator, "date" | "close" | "target">;
     environment: { python: string; strategy: string };
   };
 };

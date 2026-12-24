@@ -7,6 +7,7 @@ import {
   money,
   percent,
   trend,
+  strategyNames,
   useCommand,
   useResource,
   type Experiment,
@@ -260,7 +261,8 @@ export function PaperDesk({
                 <select name="run" required>
                   {experiments.map((row) => (
                     <option key={row.id} value={row.id}>
-                      {row.symbol} · {row.config.fast}/{row.config.slow} SMA ·{" "}
+                      {row.symbol} ·{" "}
+                      {strategyNames[row.config.strategy ?? "sma"]} ·{" "}
                       {dateLabel(row.created_at)}
                     </option>
                   ))}
