@@ -117,3 +117,47 @@ def test_reward_rounding_cannot_make_gold_cost_negative():
     result = gold.compare(info, now)
     assert result["upfront"] == result["reward"] == 10.01
     assert result["effective"] == 0
+
+
+def test_zscore_uses_prior_closes_and_trades_at_next_open():
+    closes = [10, 11, 12, 7, 9, 13, 14, 15, 16, 17, 18, 16]
+    bars = [
+        {
+            "date": (date(2025, 1, 1) + timedelta(days=index)).isoformat(),
+            "open": 8 if index == 4 else close,
+            "close": close,
+        }
+        for index, close in enumerate(closes)
+    ]
+    settings = research.ZScoreConfig(
+        dataset_id=DEMO_ID,
+        hypothesis="A drop below the rolling reference can revert",
+        strategy="zscore",
+        lookback=3,
+        entry_z=2,
+        exit_z=0,
+        capital=1000,
+        commission=1,
+        slippage_bps=0,
+    )
+    points = settings.signal_points(bars)
+    assert [point["target"] for point in points[:6]] == [None, None, None, 1, 1, 0]
+    assert points[3]["mean"] == 11
+    assert points[3]["zscore"] == pytest.approx(-4 / (2 / 3) ** 0.5)
+    flat = [{**row, "close": 10} for row in bars]
+    assert all(point["zscore"] is None for point in settings.signal_points(flat))
+    assert all(point["target"] == 0 for point in settings.signal_points(flat)[3:])
+
+    result = research.run_backtest(bars, settings)
+    buy, sell = result["trades"][:2]
+    assert (buy["side"], buy["signal_date"], buy["fill_date"]) == ("buy", "2025-01-04", "2025-01-05")
+    assert (buy["price"], buy["quantity"], buy["cash"]) == (8, 124, 7)
+    assert buy["zscore"] == points[3]["zscore"]
+    assert (sell["side"], sell["signal_date"], sell["fill_date"]) == ("sell", "2025-01-06", "2025-01-07")
+    assert (sell["price"], sell["pnl"], sell["cash"]) == (14, 742, 1742)
+
+    altered = [*bars[:-1], bars[-1] | {"close": 200}]
+    updated = research.run_backtest(altered, settings)
+    assert result["series"][:-1] == updated["series"][:-1]
+    assert result["sensitivity"] == updated["sensitivity"]
+    assert result["sensitivity"]

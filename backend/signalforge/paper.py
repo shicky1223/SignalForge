@@ -9,6 +9,8 @@ from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field
 
+from signalforge.research import STRATEGY_NAMES
+
 MAX_ORDER_QUANTITY = 1_000_000_000
 REVIEW_TRANSITIONS = {
     "proposed": {"approved", "rejected", "canceled"},
@@ -220,6 +222,7 @@ def propose_from_signal(conn, run):
     held = state.quantity(symbol)
     close = Decimal(str(signal["close"]))
     config = run["config"]
+    strategy_name = STRATEGY_NAMES[config.get("strategy", "sma")]
     available = state.cash - Decimal(str(config["commission"]))
     modeled_price = close * (1 + Decimal(str(config["slippage_bps"])) / 10000)
     quantity = floor(available / modeled_price) if target else held
@@ -233,7 +236,7 @@ def propose_from_signal(conn, run):
         side="buy" if target else "sell",
         quantity=min(quantity, MAX_ORDER_QUANTITY),
         reference_price=close.quantize(Decimal("0.000001")),
-        rationale=f"SMA target from {signal['date']}. Reference is the observed close.",
+        rationale=f"{strategy_name} target from {signal['date']}. Reference is the observed close.",
     )
     return propose(conn, order, run["id"], target)
 

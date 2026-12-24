@@ -25,6 +25,8 @@ import {
   percent,
   sessionRange,
   sourceLabel,
+  strategyNames,
+  strategySummary,
   useResource,
 } from "./model";
 import { lessons } from "./labs";
@@ -92,7 +94,11 @@ export function Performance({
         lines={
           mode === "equity"
             ? [
-                { key: "equity", name: "SMA strategy", area: true },
+                {
+                  key: "equity",
+                  name: strategyNames[run.config.strategy ?? "sma"],
+                  area: true,
+                },
                 ...(bench
                   ? [{ key: "benchmark", name: "Buy and hold", dashed: true }]
                   : []),
@@ -110,7 +116,9 @@ export function Performance({
       <div className="chart-foot">
         <span>
           <i className={mode === "equity" ? "legend mint" : "legend coral"} />
-          {mode === "equity" ? "SMA crossover" : "Peak-to-trough drawdown"}
+          {mode === "equity"
+            ? strategyNames[run.config.strategy ?? "sma"]
+            : "Peak-to-trough drawdown"}
         </span>
         {mode === "equity" && (
           <>
@@ -161,10 +169,8 @@ export function ExperimentTable({
                     <FlaskConical size={15} />
                   </span>
                   <span>
-                    <b>SMA crossover</b>
-                    <small>
-                      {row.config.fast} / {row.config.slow} sessions
-                    </small>
+                    <b>{strategyNames[row.config.strategy ?? "sma"]}</b>
+                    <small>{strategySummary(row.config)}</small>
                   </span>
                 </button>
               </td>

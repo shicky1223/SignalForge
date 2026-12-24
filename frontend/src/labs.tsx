@@ -537,6 +537,15 @@ export const lessons = [
     exercise:
       "Compare drawdown in the training and test segments. Write one reason the result might fail to generalize.",
   },
+  {
+    title: "Z-score mean reversion",
+    text: "Compare today's close with the mean and population standard deviation of the preceding closes. Take a long target below the entry threshold and hold until the exit threshold is reached. A flat reference window leaves the target unchanged.",
+    math: "z[t] = (close[t] − mean of preceding closes) / population standard deviation",
+    example:
+      "The preceding closes 10, 11 and 12 have mean 11 and standard deviation about 0.82. A new close of 9 gives z ≈ −2.45. With an entry threshold of 2, the long target is observed at that close for the next open.",
+    exercise:
+      "Use the same asset and execution costs for an SMA run and a mean-reversion run. Compare their turnover and drawdown in the test segment.",
+  },
 ];
 
 export function Learn({
@@ -586,6 +595,16 @@ export function Learn({
             )}
             <h3>Exercise</h3>
             <p>{lesson.exercise}</p>
+            {index === lessons.length - 1 && (
+              <a
+                className="text-button"
+                href="/api/strategy/source?strategy=zscore"
+                target="_blank"
+                rel="noreferrer"
+              >
+                Python implementation <ArrowRight size={14} />
+              </a>
+            )}
             {index < lessons.length - 1 && (
               <button
                 className="button primary"
@@ -596,7 +615,7 @@ export function Learn({
             )}
           </div>
         </Panel>
-        <Panel title="SMA curriculum">
+        <Panel title="Research curriculum">
           <div className="module-list">
             {lessons.map((entry, i) => (
               <button

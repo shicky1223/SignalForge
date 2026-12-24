@@ -6,6 +6,7 @@ import platform
 from contextlib import asynccontextmanager
 from datetime import date
 from pathlib import Path
+from typing import Literal
 from uuid import UUID
 
 import psycopg
@@ -16,7 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from psycopg.types.json import Jsonb
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from signalforge import gold, market, paper, research
+from signalforge import gold, market, mean_reversion, paper, research
 from signalforge.db import connect, migrate
 from signalforge.http import LocalWorkspace
 
@@ -121,13 +122,13 @@ def save_run(conn, config, rows):
         result = research.run_backtest(rows, config)
     except ArithmeticError as error:
         raise ValueError("The observed price range cannot be represented by these metrics.") from error
-    result["environment"] = {"python": platform.python_version(), "strategy": research.VERSION}
+    result["environment"] = {"python": platform.python_version(), "strategy": config.version}
     joined = conn.execute(
         """
         INSERT INTO experiments (dataset_id,config,result,strategy_version)
         VALUES (%s,%s,%s,%s) RETURNING id
     """,
-        (config.dataset_id, Jsonb(config.model_dump(mode="json")), Jsonb(result), research.VERSION),
+        (config.dataset_id, Jsonb(config.model_dump(mode="json")), Jsonb(result), config.version),
     ).fetchone()
     return experiment(conn, joined["id"])
 
@@ -198,8 +199,9 @@ def download_dataset(dataset_id: UUID, conn=DB):
 
 
 @app.get("/api/strategy/source")
-def strategy_source():
-    return PlainTextResponse(Path(research.__file__).read_text(encoding="utf-8"))
+def strategy_source(strategy: Literal["sma", "zscore"] = "sma"):
+    module = mean_reversion if strategy == "zscore" else research
+    return PlainTextResponse(Path(module.__file__).read_text(encoding="utf-8"))
 
 
 @app.get("/api/datasets/{dataset_id}/strategy")
@@ -226,7 +228,7 @@ def experiments(conn=DB):
 
 
 @app.post("/api/experiments", status_code=201)
-def create_experiment(config: research.BacktestConfig, conn=DB):
+def create_experiment(config: research.ResearchConfig, conn=DB):
     dataset(conn, config.dataset_id)
     return save_run(conn, config, market.load_bars(conn, config.dataset_id))
 
@@ -259,15 +261,34 @@ def report_text(run):
         f"| {percent(part['metrics']['benchmark_return'])} | {percent(part['metrics']['max_drawdown'])} |"
         for part in result["splits"]
     )
-    grid = (
-        "\n".join(
+    if config.get("strategy") == "zscore":
+        title = research.STRATEGY_NAMES["zscore"]
+        method = (
+            f"Z-score relative to the preceding {config['lookback']} closes using population standard deviation. "
+            f"Target long at z ≤ {-config['entry_z']:g}, cash at z ≥ {config['exit_z']:g}. "
+            "Between thresholds or with zero spread, retain the previous target."
+        )
+        grid_header = (
+            "| Prior closes | Entry threshold (−z) | Exit z | Return |\n| ---: | ---: | ---: | ---: |"
+        )
+        grid_rows = [
+            f"| {row['lookback']} | {row['entry_z']:g} | {row['exit_z']:g} | {percent(row['total_return'])} |"
+            for row in result["sensitivity"]
+        ]
+    else:
+        title = "Moving-average crossover"
+        method = (
+            f"SMA windows of {config['fast']} and {config['slow']} sessions. "
+            "Target long when the fast SMA exceeds the slow SMA at close, otherwise cash."
+        )
+        grid_header = "| Fast | Slow | Return |\n| ---: | ---: | ---: |"
+        grid_rows = [
             f"| {row['fast']} | {row['slow']} | {percent(row['total_return'])} |"
             for row in result["sensitivity"]
-        )
-        or "| — | — | Warm-up exceeds training window |"
-    )
+        ]
+    grid = grid_header + "\n" + "\n".join(grid_rows) if grid_rows else "Warm-up exceeds training window."
     warnings = "\n".join(f"- {warning}" for warning in result["warnings"])
-    return f"""# {run["symbol"]} · Moving-average crossover
+    return f"""# {run["symbol"]} · {title}
 
 Run {run["id"]} · {run["created_at"].date()}
 
@@ -279,8 +300,8 @@ Run {run["id"]} · {run["created_at"].date()}
 
 Dataset {run["dataset_name"]} ({run["adjustment"]}) from {run["source"]}.
 Range {result["series"][0]["date"]} to {result["series"][-1]["date"]}.
-SMA windows of {config["fast"]} and {config["slow"]} sessions.
-Long when the fast SMA exceeds the slow SMA at close. Execute at the following open.
+{method}
+Observe targets at the close and execute at the following open.
 Whole shares, starting equity USD {config["capital"]:,.2f}, commission USD {config["commission"]:.2f},
 and {config["slippage_bps"]:g} bps adverse slippage. Buy-and-hold uses the same entry costs.
 
@@ -296,8 +317,6 @@ Fill count {metrics["trade_count"]}. Modeled costs USD {metrics["costs"]:,.2f}.
 
 ## Training sensitivity
 
-| Fast | Slow | Return |
-| ---: | ---: | ---: |
 {grid}
 
 ## Limitations
